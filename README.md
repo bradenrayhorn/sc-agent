@@ -6,10 +6,6 @@ Little Swift MacOS SSH agent, serving an `ecdsa-sha2-nistp384` key from the Secu
 
 Written primarily by GPT-6.1 models.
 
-A small Swift `IdentityAgent` that advertises one existing CryptoTokenKit identity
-as **`ecdsa-sha2-nistp384`** and signs through Apple's Security framework. It does
-not export the private key, generate production keys, or invoke `sc_auth`.
-
 ## Instal and run
 
 ### 1. Install and select a key
