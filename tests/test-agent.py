@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """OpenSSH integration test using an ephemeral software key, never a Keychain key."""
 import os
+import plistlib
 from pathlib import Path
 import socket
 import struct
@@ -180,3 +181,49 @@ with tempfile.TemporaryDirectory(prefix="sc-agent-test-", dir="/tmp") as directo
     refused("Cannot open socket lock")
     assert target.read_text() == "preserve target"
     print("Socket safety checks passed (duplicate, active listener, files, symlinks).")
+
+    # Real launchd activation: connections start the job, and restart/termination
+    # must preserve launchd's listener rather than unlinking or rebinding it.
+    domain = f"gui/{os.getuid()}"
+    if subprocess.run(["launchctl", "print", domain], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode != 0:
+        print("SKIP launchd integration: no GUI launchd domain available.")
+    else:
+        label = f"local.sc-agent.test.{os.getpid()}"
+        service = f"{domain}/{label}"
+        activated = root / "activated.sock"
+        stderr = root / "launchd.stderr"
+        plist = root / "agent.plist"
+        plist.write_bytes(plistlib.dumps({
+            "Label": label,
+            "ProgramArguments": [str(binary), str(activated)],
+            "Sockets": {"LocalSock": {"SockPathName": str(activated),
+                                      "SockPathMode": 0o600,
+                                      "SockType": "stream"}},
+            "StandardErrorPath": str(stderr),
+        }))
+        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+        try:
+            inode = activated.stat().st_ino
+            activated_env = dict(os.environ, SSH_AUTH_SOCK=str(activated))
+
+            def check_activated():
+                public_file.write_text(subprocess.check_output(
+                    ["ssh-add", "-L"], env=activated_env, text=True, timeout=10))
+                subprocess.run(["ssh-add", "-T", str(public_file)],
+                               env=activated_env, check=True, timeout=10)
+                assert activated.stat().st_ino == inode, "launchd socket was replaced"
+                assert not Path(str(activated) + ".lock").exists()
+
+            check_activated()
+            subprocess.run(["launchctl", "kill", "SIGTERM", service], check=True)
+            time.sleep(0.5)
+            assert activated.exists(), "agent unlinked launchd's socket on SIGTERM"
+            subprocess.run(["launchctl", "kickstart", "-k", service], check=True)
+            check_activated()
+            assert not stderr.exists() or not stderr.read_text(), stderr.read_text()
+            print("Launchd integration passed (activation, signing, termination, restart, socket ownership).")
+        finally:
+            if stderr.exists() and stderr.read_text():
+                print(stderr.read_text())
+            subprocess.run(["launchctl", "bootout", service], check=True)

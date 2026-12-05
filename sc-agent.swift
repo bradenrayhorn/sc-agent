@@ -294,6 +294,58 @@ func peerHasUID(_ fd: Int32, _ expectedUID: uid_t) -> Bool {
     return getpeereid(fd, &uid, &gid) == 0 && uid == expectedUID
 }
 
+// launchd owns the pathname for activated sockets; never unlink or rebind it.
+func activatedSocket(_ path: String) throws -> Int32? {
+    let storage = UnsafeMutablePointer<UnsafeMutablePointer<Int32>>.allocate(capacity: 1)
+    defer { storage.deallocate() }
+    var count = 0
+    let result = launch_activate_socket("LocalSock", storage, &count)
+    if result == ENOENT || result == ESRCH { return nil }
+    guard result == 0 else {
+        throw AgentError("launch_activate_socket: \(String(cString: strerror(result)))")
+    }
+    let descriptors = storage.pointee
+    defer { free(descriptors) }
+    var accepted = false
+    defer { if !accepted { for i in 0..<count { Darwin.close(descriptors[i]) } } }
+    guard count == 1 else { throw AgentError("LocalSock must contain exactly one Unix listener") }
+    let fd = descriptors[0]
+    var address = sockaddr_un()
+    var length = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let status = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(fd, $0, &length)
+        }
+    }
+    guard status == 0, address.sun_family == AF_UNIX else {
+        throw AgentError("LocalSock must be a Unix-domain socket")
+    }
+    let actualPath = withUnsafeBytes(of: address.sun_path) { bytes in
+        String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
+    }
+    var socketType: Int32 = 0
+    var optionLength = socklen_t(MemoryLayout.size(ofValue: socketType))
+    var info = stat()
+    guard actualPath == path else {
+        throw AgentError("LocalSock path \(actualPath) does not match --socket \(path)")
+    }
+    guard getsockopt(fd, SOL_SOCKET, SO_TYPE, &socketType, &optionLength) == 0,
+          socketType == SOCK_STREAM else { throw AgentError("LocalSock must be a stream socket") }
+    guard lstat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFSOCK,
+          info.st_uid == getuid(), (info.st_mode & 0o077) == 0 else {
+        throw AgentError("LocalSock must be a private listener owned by you at \(path)")
+    }
+    // The accept loop expects blocking descriptors, regardless of launchd defaults.
+    let flags = fcntl(fd, F_GETFL)
+    guard flags >= 0, fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0,
+          fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+        throw AgentError("Cannot configure LocalSock")
+    }
+    guard listen(fd, 16) == 0 else { throw AgentError("LocalSock listen() failed") }
+    accepted = true
+    return fd
+}
+
 func serve(_ path: String, _ identity: Identity) throws {
     guard path.hasPrefix("/") else { throw AgentError("Use an absolute socket path") }
     let parent = (path as NSString).deletingLastPathComponent
@@ -303,6 +355,11 @@ func serve(_ path: String, _ identity: Identity) throws {
         throw AgentError("Socket parent must be a real directory owned by you with mode 0700: \(parent)")
     }
     try requireNoDirectoryACL(parent)
+    if let fd = try activatedSocket(path) {
+        defer { Darwin.close(fd) }
+        try acceptClients(fd, identity, path: path, ownsPath: false)
+        return
+    }
     var address = sockaddr_un()
     address.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8) + [0]
@@ -325,12 +382,19 @@ func serve(_ path: String, _ identity: Identity) throws {
     guard bound == 0 else { throw AgentError("bind: \(String(cString: strerror(errno)))") }
     defer { unlink(path) }
     guard listen(fd, 16) == 0 else { throw AgentError("listen() failed") }
+    try acceptClients(fd, identity, path: path, ownsPath: true)
+}
+
+func acceptClients(_ fd: Int32, _ identity: Identity, path: String, ownsPath: Bool) throws {
     // Keep the accept loop independent of authentication UI and persistent clients.
     let slots = DispatchSemaphore(value: 16)
     signal(SIGINT, SIG_IGN); signal(SIGTERM, SIG_IGN)
     let signals = [SIGINT, SIGTERM].map { number -> DispatchSourceSignal in
         let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
-        source.setEventHandler { unlink(path); exit(0) }
+        source.setEventHandler {
+            if ownsPath { unlink(path) }
+            exit(0)
+        }
         source.resume(); return source
     }
     defer { signals.forEach { $0.cancel() } }

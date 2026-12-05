@@ -47,12 +47,18 @@ Save the following as `~/Library/LaunchAgents/local.sc-agent.plist`.
         <string>/Users/YOURNAME/.ssh/sc-agent/agent.sock</string>
     </array>
 
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>ThrottleInterval</key>
-    <integer>10</integer>
+    <key>Sockets</key>
+    <dict>
+        <key>LocalSock</key>
+        <dict>
+            <key>SockType</key>
+            <string>stream</string>
+            <key>SockPathName</key>
+            <string>/Users/YOURNAME/.ssh/sc-agent/agent.sock</string>
+            <key>SockPathMode</key>
+            <integer>384</integer>
+        </dict>
+    </dict>
 </dict>
 </plist>
 ```
