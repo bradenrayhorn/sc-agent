@@ -82,14 +82,55 @@ func sshSignature(_ der: Data) throws -> Data {
     return result.data
 }
 
+func runConfirmationScript(_ script: String) throws -> Data {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = ["-s", "se", "-l", "JavaScript", "-e", script]
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+        throw AgentError("Signing confirmation cancelled or failed")
+    }
+    return data
+}
+
+func confirmSigning(_ name: String, _ fingerprint: String,
+                    run: (String) throws -> Data = runConfirmationScript) throws -> Bool {
+    // JSON-encode identity text rather than interpolating it into JavaScript source.
+    let message = "Allow SSH with \(name)?"
+    let encoded = try JSONSerialization.data(withJSONObject: [message])
+    let literal = String(decoding: encoded, as: UTF8.self)
+    let script = """
+    var app = Application.currentApplication();
+    app.includeStandardAdditions = true;
+    app.displayDialog(\(literal)[0], {
+        defaultAnswer: "",
+        withTitle: "sc-agent confirmation",
+        buttons: ["Cancel", "Approve"],
+        defaultButton: "Approve",
+        cancelButton: "Cancel"
+    });
+    """
+    let result = try JSONSerialization.jsonObject(with: run(script)) as? [String: Any]
+    return result?["buttonReturned"] as? String == "Approve"
+        && result?["textReturned"] as? String == "yes"
+}
+
 final class Identity {
     let key: SecKey
     let publicBlob: Data
     let name: String
     let fingerprint: String
     private let signingLock = NSLock()
+    private let confirm: (String, String) throws -> Bool
 
-    init(key: SecKey, publicKey: SecKey, name: String) throws {
+    init(key: SecKey, publicKey: SecKey, name: String,
+         confirm: @escaping (String, String) throws -> Bool = { try confirmSigning($0, $1) }) throws {
+        self.confirm = confirm
         var error: Unmanaged<CFError>?
         guard let raw = SecKeyCopyExternalRepresentation(publicKey, &error) as Data? else {
             throw error!.takeRetainedValue() as Error
@@ -124,6 +165,7 @@ final class Identity {
             guard requestedKey == publicBlob, flags == 0 else { return Data([5]) }
             signingLock.lock()
             defer { signingLock.unlock() }
+            guard try confirm(name, fingerprint) else { return Data([5]) }
             var error: Unmanaged<CFError>?
             guard let signature = SecKeyCreateSignature(key, signingAlgorithm, message as CFData, &error) as Data? else {
                 throw error!.takeRetainedValue() as Error

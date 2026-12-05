@@ -27,7 +27,65 @@ let attrs: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrime
                            kSecAttrKeySizeInBits as String: 384]
 guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
       let pub = SecKeyCopyPublicKey(key) else { fatalError("test key generation failed") }
-let testIdentity = try Identity(key: key, publicKey: pub, name: "ephemeral-integration-test")
+// Test prompt parsing without opening a GUI, including hostile identity text.
+let hostileName = "key\"\\\n'); throw new Error('injected'); //"
+for (button, answer, allowed) in [("Approve", "yes", true), ("Approve", "no", false),
+                                  ("Approve", "YES", false), ("Approve", " yes", false),
+                                  ("Approve", "yes\\n", false), ("Approve", "", false),
+                                  ("Cancel", "yes", false)] {
+    let actual = try confirmSigning(hostileName, "SHA256:test", run: { script in
+        guard !script.contains(hostileName) else { fatalError("Unescaped prompt text") }
+        return try JSONSerialization.data(withJSONObject: ["buttonReturned": button, "textReturned": answer])
+    })
+    guard actual == allowed else { fatalError("Confirmation parsing failed") }
+}
+for output in [Data("{}".utf8), Data("null".utf8), Data("not JSON".utf8)] {
+    do {
+        if try confirmSigning("test", "SHA256:test", run: { _ in output }) {
+            fatalError("Malformed prompt response approved")
+        }
+    } catch { /* Parse failures deny signing. */ }
+}
+do {
+    _ = try confirmSigning("test", "SHA256:test", run: { _ in throw AgentError("cancelled") })
+    fatalError("Prompt failure was ignored")
+} catch { }
+
+var confirmations = 0
+var approved = false
+var promptFails = false
+let testIdentity = try Identity(key: key, publicKey: pub, name: "ephemeral-integration-test",
+                               confirm: { name, fingerprint in
+    guard name == "ephemeral-integration-test", fingerprint.hasPrefix("SHA256:") else {
+        fatalError("Missing confirmation context")
+    }
+    confirmations += 1
+    if promptFails { throw AgentError("prompt failed") }
+    return approved
+})
+func signRequest(_ blob: Data, flags: UInt32 = 0) -> Data {
+    var request = Wire(Data([13]))
+    request.putString(blob); request.putString("test message"); request.put(flags)
+    return request.data
+}
+_ = try testIdentity.reply(Data([11]))
+_ = try testIdentity.reply(signRequest(Data()))
+_ = try testIdentity.reply(signRequest(testIdentity.publicBlob, flags: 1))
+guard confirmations == 0 else { fatalError("Non-signing request prompted") }
+guard try testIdentity.reply(signRequest(testIdentity.publicBlob)) == Data([5]),
+      confirmations == 1 else { fatalError("Denied signature succeeded") }
+promptFails = true
+do {
+    _ = try testIdentity.reply(signRequest(testIdentity.publicBlob))
+    fatalError("Prompt failure allowed signing")
+} catch { }
+promptFails = false
+approved = true
+for expected in 3...4 {
+    guard try testIdentity.reply(signRequest(testIdentity.publicBlob)).first == 14,
+          confirmations == expected else { fatalError("Signature did not require fresh approval") }
+}
+print("Confirmation tests passed (exact yes, cancellation/errors, validation, per-signature approval).")
 do { try serve(CommandLine.arguments[1], testIdentity) }
 // Expose startup failures to assertions without querying the system log store.
 catch {
