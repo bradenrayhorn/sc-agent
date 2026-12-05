@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""OpenSSH integration test using an ephemeral software key, never a Keychain key."""
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+source = Path(__file__).resolve().parents[1] / "sc-agent.swift"
+# Reuse the actual implementation, replacing only the command-line entry point.
+implementation = source.read_text().split("let usage =", 1)[0]
+harness = r'''
+// Exercise actual kernel peer credentials without requiring another user or root.
+var pair: [Int32] = [-1, -1]
+guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else {
+    fatalError("test socketpair failed")
+}
+guard peerHasUID(pair[0], geteuid()),
+      !peerHasUID(pair[0], geteuid() ^ 1),
+      !peerHasUID(-1, geteuid()) else { fatalError("peer UID checks failed") }
+pair.forEach { _ = Darwin.close($0) }
+var error: Unmanaged<CFError>?
+let attrs: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+                           kSecAttrKeySizeInBits as String: 384]
+guard let key = SecKeyCreateRandomKey(attrs as CFDictionary, &error),
+      let pub = SecKeyCopyPublicKey(key) else { fatalError("test key generation failed") }
+let testIdentity = try Identity(key: key, publicKey: pub, name: "ephemeral-integration-test")
+do { try serve(CommandLine.arguments[1], testIdentity) }
+// Expose startup failures to assertions without querying the system log store.
+catch {
+    FileHandle.standardError.write(Data(("Error: \(error)\n").utf8))
+    exit(1)
+}
+'''
+
+
+def frame(body):
+    return struct.pack(">I", len(body)) + body
+
+
+def read_exact(client, count):
+    result = b""
+    while len(result) < count:
+        chunk = client.recv(count - len(result))
+        assert chunk, "unexpected EOF"
+        result += chunk
+    return result
+
+
+def reply(client):
+    size = struct.unpack(">I", read_exact(client, 4))[0]
+    return read_exact(client, size)
+
+
+with tempfile.TemporaryDirectory(prefix="sc-agent-test-", dir="/tmp") as directory:
+    root = Path(directory)
+    swift = root / "main.swift"
+    swift.write_text(implementation + harness)
+    binary = root / "test-agent"
+    subprocess.run(["swiftc", "-O", str(swift), "-o", str(binary)], check=True)
+    sock = root / "agent.sock"
+    process = subprocess.Popen([str(binary), str(sock)])
+    try:
+        for _ in range(200):
+            if sock.exists():
+                break
+            assert process.poll() is None, "agent exited early"
+            time.sleep(0.025)
+        assert sock.exists(), "agent failed to start"
+        assert sock.stat().st_mode & 0o777 == 0o700  # socket created under umask 0077
+        env = dict(os.environ, SSH_AUTH_SOCK=str(sock))
+        public = subprocess.check_output(["ssh-add", "-L"], env=env, text=True)
+        assert public.startswith("ecdsa-sha2-nistp384 "), public
+        public_file = root / "identity.pub"
+        public_file.write_text(public)
+        subprocess.run(["ssh-keygen", "-lf", str(public_file)], check=True)
+        # OpenSSH asks the agent to sign random data, then verifies the signature.
+        subprocess.run(["ssh-add", "-T", str(public_file)], env=env, check=True, timeout=10)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(5)
+            client.connect(str(sock))
+            # Unsupported operations and malformed requests must fail, not disconnect.
+            for body in [b"\x11", b"\x0d", b"\x0bextra"]:
+                client.sendall(frame(body))
+                assert reply(client) == b"\x05"
+            # Fragment a frame and pipeline another frame on the same connection.
+            packet = frame(b"\x0b")
+            client.sendall(packet[:2])
+            client.sendall(packet[2:] + packet)
+            assert reply(client)[0] == 12
+            assert reply(client)[0] == 12
+            # A held-open client must not block other SSH clients.
+            subprocess.run(["ssh-add", "-T", str(public_file)], env=env, check=True, timeout=10)
+        # A duplicate must fail without disturbing the current listener.
+        contender = subprocess.run([str(binary), str(sock)], capture_output=True, text=True, timeout=5)
+        assert contender.returncode != 0 and "socket lock" in contender.stderr, contender.stderr
+        subprocess.run(["ssh-add", "-T", str(public_file)], env=env, check=True, timeout=10)
+
+        # SIGKILL leaves a stale socket; a fresh agent must recover automatically.
+        process.kill()
+        process.wait(timeout=5)
+        assert sock.exists(), "SIGKILL unexpectedly removed socket"
+        old_inode = sock.stat().st_ino
+        process = subprocess.Popen([str(binary), str(sock)])
+        for _ in range(200):
+            if sock.exists() and sock.stat().st_ino != old_inode:
+                break
+            assert process.poll() is None, "restart failed"
+            time.sleep(0.025)
+        assert process.poll() is None
+        public_file.write_text(subprocess.check_output(["ssh-add", "-L"], env=env, text=True, timeout=5))
+        subprocess.run(["ssh-add", "-T", str(public_file)], env=env, check=True, timeout=10)
+        print("OpenSSH integration passed (list, sign/verify, framing, concurrent clients, crash recovery).")
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    assert not sock.exists(), "socket was not cleaned up"
+    assert Path(str(sock) + ".lock").exists(), "lock file must remain to avoid inode races"
+
+    def refused(message):
+        result = subprocess.run([str(binary), str(sock)], capture_output=True, text=True, timeout=5)
+        assert result.returncode != 0 and message in result.stderr, result.stderr
+
+    # chmod 0700 alone must not make an ACL-bearing directory acceptable.
+    # Both granting and deny-only ACLs are rejected by the conservative policy.
+    lock = Path(str(sock) + ".lock")
+    lock_inode = lock.stat().st_ino
+    for acl in ["everyone allow read,write,execute,file_inherit,directory_inherit",
+                "everyone deny delete"]:
+        subprocess.run(["chmod", "+a", acl, str(root)], check=True)
+        try:
+            subprocess.run(["chmod", "700", str(root)], check=True)
+            assert root.stat().st_mode & 0o777 == 0o700
+            refused("no extended ACL entries")
+            assert not sock.exists(), "ACL rejection must precede socket creation"
+            assert lock.stat().st_ino == lock_inode
+        finally:
+            subprocess.run(["chmod", "-N", str(root)], check=True)
+    # Removing the ACL restores normal startup, without touching the lock file.
+    process = subprocess.Popen([str(binary), str(sock)])
+    try:
+        for _ in range(200):
+            if sock.exists():
+                break
+            assert process.poll() is None, "agent exited after ACL removal"
+            time.sleep(0.025)
+        assert sock.exists()
+        subprocess.run(["ssh-add", "-L"], env=env, check=True, timeout=5,
+                       stdout=subprocess.DEVNULL)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    assert not sock.exists()
+    print("Access checks passed (peer UID match/mismatch/error, ACL rejection and recovery).")
+
+    # Never delete a regular file, symlink, or somebody else's active listener.
+    sock.write_text("do not remove")
+    refused("non-socket")
+    assert sock.read_text() == "do not remove"
+    sock.unlink()
+    target = root / "target"
+    target.write_text("preserve target")
+    sock.symlink_to(target)
+    refused("non-socket")
+    assert sock.is_symlink() and target.read_text() == "preserve target"
+    sock.unlink()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(sock))
+        listener.listen(4)
+        inode = sock.stat().st_ino
+        refused("Socket is active")
+        assert sock.stat().st_ino == inode
+    sock.unlink()
+    # Do not follow a symlink used as a lock file, either.
+    lock = Path(str(sock) + ".lock")
+    lock.unlink()
+    lock.symlink_to(target)
+    refused("Cannot open socket lock")
+    assert target.read_text() == "preserve target"
+    print("Socket safety checks passed (duplicate, active listener, files, symlinks).")
